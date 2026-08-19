@@ -15,6 +15,8 @@ from urllib.request import Request, urlopen
 
 from mcp.server import MCPServer
 
+from hwpx import Paragraph, write_hwpx
+
 
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
 DEFAULT_RESULT_LIMIT = 5
@@ -23,7 +25,13 @@ MAX_DETAIL_IDS = 10
 
 ENV_PATH = Path(__file__).with_name(".env")
 DB_PATH = Path(__file__).with_name("reports.db")
+EXPORT_DIR = Path(__file__).with_name("exports")
 CITATION_MARKER_PATTERN = re.compile(r"\[(\d+)\]")
+HEADING_PATTERN = re.compile(r"^#{1,6}\s+(.*)$")
+BULLET_PATTERN = re.compile(r"^\s*[-*]\s+(.*)$")
+BOLD_DELIMITER = "**"
+INVALID_FILENAME_PATTERN = re.compile(r'[\\/:*?"<>|\s]+')
+MAX_FILENAME_STEM = 60
 SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS reports (
@@ -31,7 +39,8 @@ SCHEMA_STATEMENTS = (
         title      TEXT NOT NULL,
         question   TEXT NOT NULL,
         body       TEXT NOT NULL,
-        created_at TEXT NOT NULL          -- ISO 8601 UTC
+        created_at TEXT NOT NULL,         -- ISO 8601 UTC, 최초 저장 시각
+        updated_at TEXT                   -- 갱신 시각. 갱신 전에는 NULL
     )
     """,
     """
@@ -264,11 +273,20 @@ def _database() -> Iterator[sqlite3.Connection]:
 
 
 def _init_database() -> None:
-    """DB 파일이 없으면 만들고 스키마를 초기화한다."""
+    """DB 파일이 없으면 만들고 스키마를 초기화한다.
+
+    updated_at 없이 만들어진 기존 DB에는 컬럼을 추가한다. 기존 행은 NULL로 남는다.
+    """
 
     with _database() as connection:
         for statement in SCHEMA_STATEMENTS:
             connection.execute(statement)
+
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(reports)")
+        }
+        if "updated_at" not in columns:
+            connection.execute("ALTER TABLE reports ADD COLUMN updated_at TEXT")
 
 
 def _bare_openalex_id(value: str | None) -> str:
@@ -384,8 +402,9 @@ def save_report(
     question: str,
     body: str,
     sources: list[dict[str, Any]],
+    report_id: int | None = None,
 ) -> dict[str, Any]:
-    """비교·분석한 결과를 근거와 출처가 포함된 리포트로 저장한다.
+    """비교·분석한 결과를 근거와 출처가 포함된 리포트로 저장하거나 갱신한다.
 
     저장 전에 서버가 모든 출처를 OpenAlex에서 조회해 실존을 확인하고, 본문의
     [n] 마커와 sources의 대응을 검사한다. 하나라도 어긋나면 저장하지 않는다.
@@ -401,6 +420,10 @@ def save_report(
         sources: 근거 논문 목록. 1편 이상 10편 이하이며 배열 순서가 곧 인용
             번호다. 각 항목은 get_paper_details가 반환한 openalex_id와, 그
             논문이 리포트의 어느 근거인지 한 줄로 적은 note를 포함한다.
+        report_id: 생략하면 새 리포트를 저장한다. 기존 리포트를 고칠 때만 그
+            식별자를 넘기며, 이때 title·question·body·sources가 모두 새 값으로
+            교체된다. 일부만 고칠 수는 없으므로 바꾸지 않을 항목도 그대로 다시
+            넘겨야 한다. 검증에 걸리면 기존 리포트는 그대로 남는다.
     """
 
     normalized_title = title.strip()
@@ -431,22 +454,58 @@ def save_report(
     if works is None:
         return {"error": verification_error}
 
-    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         with _database() as connection:
-            cursor = connection.execute(
-                "INSERT INTO reports (title, question, body, created_at)"
-                " VALUES (?, ?, ?, ?)",
-                (normalized_title, normalized_question, normalized_body, created_at),
-            )
-            report_id = int(cursor.lastrowid)
+            if report_id is None:
+                cursor = connection.execute(
+                    "INSERT INTO reports (title, question, body, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (
+                        normalized_title,
+                        normalized_question,
+                        normalized_body,
+                        timestamp,
+                    ),
+                )
+                stored_id = int(cursor.lastrowid)
+                created_at, updated_at = timestamp, None
+            else:
+                existing = connection.execute(
+                    "SELECT created_at FROM reports WHERE id = ?", (report_id,)
+                ).fetchone()
+                if existing is None:
+                    return {
+                        "error": (
+                            f"report_id {report_id}에 해당하는 리포트를 찾을 수 없어"
+                            " 갱신하지 않았습니다."
+                        )
+                    }
+
+                connection.execute(
+                    "UPDATE reports SET title = ?, question = ?, body = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (
+                        normalized_title,
+                        normalized_question,
+                        normalized_body,
+                        timestamp,
+                        report_id,
+                    ),
+                )
+                connection.execute(
+                    "DELETE FROM report_sources WHERE report_id = ?", (report_id,)
+                )
+                stored_id = report_id
+                created_at, updated_at = existing["created_at"], timestamp
+
             connection.executemany(
                 "INSERT INTO report_sources (report_id, citation_index, openalex_id,"
                 " note, title, publication_year, doi, url)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     _source_row(
-                        report_id,
+                        stored_id,
                         citation_index,
                         source,
                         works[_bare_openalex_id(source["openalex_id"])],
@@ -458,10 +517,11 @@ def save_report(
         return {"error": f"리포트를 저장하지 못했습니다: {error}"}
 
     return {
-        "report_id": report_id,
+        "report_id": stored_id,
         "title": normalized_title,
         "source_count": len(normalized_sources),
         "created_at": created_at,
+        "updated_at": updated_at,
     }
 
 
@@ -477,7 +537,7 @@ def list_reports() -> dict[str, Any]:
         with _database() as connection:
             rows = connection.execute(
                 "SELECT reports.id, reports.title, reports.question,"
-                " reports.created_at,"
+                " reports.created_at, reports.updated_at,"
                 " (SELECT COUNT(*) FROM report_sources"
                 "  WHERE report_sources.report_id = reports.id) AS source_count"
                 " FROM reports"
@@ -492,11 +552,49 @@ def list_reports() -> dict[str, Any]:
             "title": row["title"],
             "question": row["question"],
             "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
             "source_count": row["source_count"],
         }
         for row in rows
     ]
     return {"count": len(reports), "reports": reports}
+
+
+def _load_report(report_id: int) -> tuple[dict[str, Any] | None, str | None]:
+    """리포트 본문과 출처를 인용 번호 순으로 읽어 (리포트, 오류)를 반환한다."""
+
+    try:
+        with _database() as connection:
+            report = connection.execute(
+                "SELECT id, title, question, body, created_at, updated_at"
+                " FROM reports WHERE id = ?",
+                (report_id,),
+            ).fetchone()
+            if report is None:
+                return None, (
+                    f"report_id {report_id}에 해당하는 리포트를 찾을 수 없습니다."
+                )
+
+            source_rows = connection.execute(
+                "SELECT citation_index, openalex_id, title, note, publication_year,"
+                " doi, url"
+                " FROM report_sources WHERE report_id = ? ORDER BY citation_index",
+                (report_id,),
+            ).fetchall()
+    except sqlite3.Error as error:
+        return None, f"리포트를 조회하지 못했습니다: {error}"
+
+    sources = [dict(row) for row in source_rows]
+    return {
+        "report_id": report["id"],
+        "title": report["title"],
+        "question": report["question"],
+        "body": report["body"],
+        "created_at": report["created_at"],
+        "updated_at": report["updated_at"],
+        "source_count": len(sources),
+        "sources": sources,
+    }, None
 
 
 @server.tool(structured_output=True)
@@ -510,39 +608,11 @@ def get_report(report_id: int) -> dict[str, Any]:
         report_id: list_reports 또는 save_report가 반환한 리포트 식별자.
     """
 
-    try:
-        with _database() as connection:
-            report = connection.execute(
-                "SELECT id, title, question, body, created_at"
-                " FROM reports WHERE id = ?",
-                (report_id,),
-            ).fetchone()
-            if report is None:
-                return {
-                    "error": (
-                        f"report_id {report_id}에 해당하는 리포트를 찾을 수 없습니다."
-                    )
-                }
+    report, error = _load_report(report_id)
+    if report is None:
+        return {"error": error}
 
-            source_rows = connection.execute(
-                "SELECT citation_index, openalex_id, title, note, publication_year,"
-                " doi, url"
-                " FROM report_sources WHERE report_id = ? ORDER BY citation_index",
-                (report_id,),
-            ).fetchall()
-    except sqlite3.Error as error:
-        return {"error": f"리포트를 조회하지 못했습니다: {error}"}
-
-    sources = [dict(row) for row in source_rows]
-    return {
-        "report_id": report["id"],
-        "title": report["title"],
-        "question": report["question"],
-        "body": report["body"],
-        "created_at": report["created_at"],
-        "source_count": len(sources),
-        "sources": sources,
-    }
+    return report
 
 
 @server.tool(structured_output=True)
@@ -566,6 +636,122 @@ def delete_report(report_id: int) -> dict[str, Any]:
         return {"error": f"report_id {report_id}에 해당하는 리포트를 찾을 수 없습니다."}
 
     return {"report_id": report_id, "deleted": True}
+
+
+def _emphasis_runs(text: str) -> list[tuple[str, bool]]:
+    """`**강조**` 표기를 굵은 런으로 나눈다. 짝이 맞지 않으면 전부 평문으로 둔다."""
+
+    segments = text.split(BOLD_DELIMITER)
+    if len(segments) % 2 == 0:
+        return [(text, False)]
+
+    return [
+        (segment, index % 2 == 1)
+        for index, segment in enumerate(segments)
+        if segment
+    ]
+
+
+def _body_paragraphs(body: str) -> list[Paragraph]:
+    """본문 Markdown을 문단 목록으로 옮긴다.
+
+    소제목·글머리 기호·굵은 글씨만 서식으로 옮기고 나머지 표기는 글자 그대로
+    남는다. 문단 사이 간격은 문단 모양이 주므로 빈 줄은 버린다.
+    """
+
+    paragraphs: list[Paragraph] = []
+    for line in body.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+
+        heading = HEADING_PATTERN.match(text)
+        if heading:
+            paragraphs.append(("heading", _emphasis_runs(heading.group(1))))
+            continue
+
+        bullet = BULLET_PATTERN.match(text)
+        if bullet:
+            paragraphs.append(
+                ("bullet", [("· ", False), *_emphasis_runs(bullet.group(1))])
+            )
+            continue
+
+        paragraphs.append(("body", _emphasis_runs(text)))
+
+    return paragraphs
+
+
+def _source_paragraphs(sources: list[dict[str, Any]]) -> list[Paragraph]:
+    """출처 목록을 인용 번호·서지·근거·주소 순서의 문단으로 만든다."""
+
+    paragraphs: list[Paragraph] = [("heading", [("출처", False)])]
+    for source in sources:
+        year = source["publication_year"]
+        described = source["title"] + (f" ({year})" if year else "")
+        paragraphs.append(
+            ("source", [(f"[{source['citation_index']}] ", True), (described, False)])
+        )
+        paragraphs.append(("source_detail", [(f"근거 — {source['note']}", False)]))
+
+        address = source["doi"] or source["url"]
+        if address:
+            paragraphs.append(("source_detail", [(address, False)]))
+
+    return paragraphs
+
+
+def _report_paragraphs(report: dict[str, Any]) -> list[Paragraph]:
+    written_at = report["updated_at"] or report["created_at"]
+    label = "갱신" if report["updated_at"] else "작성"
+    summary = f"{label} {written_at} · 출처 {report['source_count']}편"
+    return [
+        ("title", [(report["title"], False)]),
+        ("meta", [(f"연구 질문 — {report['question']}", False)]),
+        ("meta", [(summary, False)]),
+        *_body_paragraphs(report["body"]),
+        *_source_paragraphs(report["sources"]),
+    ]
+
+
+def _export_filename(report_id: int, title: str) -> str:
+    """제목을 파일명에 쓸 수 있게 다듬는다. 남는 글자가 없으면 번호만 쓴다."""
+
+    stem = INVALID_FILENAME_PATTERN.sub("_", title).strip("_. ")[:MAX_FILENAME_STEM]
+    return f"report-{report_id}-{stem}.hwpx" if stem else f"report-{report_id}.hwpx"
+
+
+@server.tool(structured_output=True)
+def export_report_hwpx(report_id: int, output_dir: str | None = None) -> dict[str, Any]:
+    """저장된 리포트를 아래한글 문서(.hwpx)로 내보낸다.
+
+    제목·연구 질문·본문·출처 목록을 한 문서에 담는다. HWPX는 한글 2014 이상이
+    기본으로 여는 개방형 표준 형식이다.
+
+    Args:
+        report_id: 내보낼 리포트의 식별자.
+        output_dir: 저장할 디렉터리. 생략하면 server.py 옆의 exports에 저장한다.
+            없으면 만든다.
+    """
+
+    report, load_error = _load_report(report_id)
+    if report is None:
+        return {"error": load_error}
+
+    directory = Path(output_dir).expanduser() if output_dir else EXPORT_DIR
+    file_path = directory / _export_filename(report_id, report["title"])
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        write_hwpx(file_path, report["title"], _report_paragraphs(report))
+    except OSError as error:
+        return {"error": f"한글 문서를 저장하지 못했습니다: {error}"}
+
+    return {
+        "report_id": report_id,
+        "title": report["title"],
+        "file_path": str(file_path.resolve()),
+        "source_count": report["source_count"],
+    }
 
 
 if __name__ == "__main__":
