@@ -79,11 +79,36 @@ MCP Host는 위 명령으로 Server를 실행하고 표준 입력과 표준 출�
 
 ```text
 search_papers_by_title
+get_paper_details
+save_report
+list_reports
+get_report
+delete_report
 ```
 
-입력한 논문명을 OpenAlex에서 검색하고 관련 논문 목록을 반환한다.
+`search_papers_by_title`은 입력한 논문명을 OpenAlex에서 검색하고 관련 논문 목록을 반환한다. 제목·발행 연도·저자·DOI·OpenAlex 주소와 함께, 어떤 논문을 더 볼지 고르는 데 필요한 인용 수와 대표 주제를 포함한다. 초록은 포함하지 않는다.
 
-OpenAlex API 키가 있다면 실행 환경의 `OPENALEX_API_KEY` 값으로 전달할 수 있다. 기본적인 검색은 API 키 없이도 실행할 수 있다.
+`get_paper_details`는 검색 결과에서 고른 `openalex_id` 목록(최대 10편)을 받아 초록, 주제, 오픈 액세스 여부, 참고문헌 수를 한 번의 요청으로 반환한다. 초록은 OpenAlex가 역색인으로 제공하므로 평문으로 되돌려 전달한다.
+
+`save_report`는 비교·분석한 본문과 출처(`openalex_id`, `note`)를 받아 리포트를 저장한다. 저장 전에 서버가 두 가지를 강제한다. 모든 출처를 OpenAlex에서 한 번에 조회해 실존을 확인하고, 본문의 `[n]` 인용 마커가 `sources` 배열의 번호(1부터 연속)와 정확히 일치하는지 검사한다. 하나라도 어긋나면 아무것도 저장하지 않는다. 출처의 제목·발행 연도·DOI·주소는 클라이언트가 아니라 서버가 OpenAlex 응답에서 채운다.
+
+`list_reports`는 저장된 리포트를 본문 없이 최신순으로 나열하고, `get_report`는 `report_id`로 본문과 모든 출처를 인용 번호 순으로 불러오며, `delete_report`는 리포트와 그 출처를 함께 삭제한다.
+
+## 데이터 보존
+
+리포트는 `server.py`와 같은 디렉터리의 `reports.db`(SQLite)에 저장한다. 서버를 실행할 때 파일이 없으면 만들고 스키마를 초기화하므로 별도의 준비 과정은 없다. 이 파일은 `.gitignore`가 제외한다.
+
+## OpenAlex API 키
+
+OpenAlex는 API 키를 요구한다. 무료 티어는 하루 $1이며 UTC 자정마다 리셋된다. 검색 요청은 회당 약 $0.001, 단건 조회는 약 $0.0001이므로 실습에는 충분하다. 키 없이 호출하면 공용 예산이 소진된 시점부터 `HTTP 429`가 반환된다.
+
+키는 [openalex.org](https://openalex.org)에서 계정을 만들면 발급된다. 발급받은 키는 저장소 루트의 `.env`에 붙여넣는다.
+
+```text
+OPENALEX_API_KEY=발급받은_키
+```
+
+`.env`는 `.gitignore`가 제외하므로 커밋되지 않는다. 서버는 시작할 때 이 파일을 읽어 환경변수로 올리며, 이미 환경변수가 설정되어 있으면 그 값을 그대로 쓴다.
 
 ## 프로젝트 스킬
 
